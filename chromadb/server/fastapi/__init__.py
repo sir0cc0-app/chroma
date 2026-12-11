@@ -10,7 +10,6 @@ from typing import (
     Tuple,
 )
 import fastapi
-import orjson
 from anyio import (
     to_thread,
     CapacityLimiter,
@@ -18,7 +17,7 @@ from anyio import (
 from fastapi import FastAPI as _FastAPI, Response, Request
 from fastapi.openapi.utils import get_openapi
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi import HTTPException, status
 from functools import wraps
@@ -74,6 +73,7 @@ import logging
 
 from chromadb.telemetry.product.events import ServerStartEvent
 from chromadb.utils.fastapi import fastapi_json_response, string_to_uuid as _uuid
+from chromadb.utils.json import dumps, loads
 from opentelemetry import trace
 
 from chromadb.telemetry.opentelemetry.fastapi import instrument_fastapi
@@ -88,6 +88,11 @@ from chromadb.telemetry.opentelemetry import (
 from chromadb.types import Collection as CollectionModel
 
 logger = logging.getLogger(__name__)
+
+
+class ChromaJSONResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        return dumps(content)
 
 
 def rate_limit(func):
@@ -127,18 +132,18 @@ async def catch_exceptions_middleware(
     except ChromaError as e:
         return fastapi_json_response(e)
     except ValueError as e:
-        return ORJSONResponse(
+        return ChromaJSONResponse(
             content={"error": "InvalidArgumentError", "message": str(e)},
             status_code=400,
         )
     except TypeError as e:
-        return ORJSONResponse(
+        return ChromaJSONResponse(
             content={"error": "InvalidArgumentError", "message": str(e)},
             status_code=400,
         )
     except Exception as e:
         logger.exception(e)
-        return ORJSONResponse(content={"error": repr(e)}, status_code=500)
+        return ChromaJSONResponse(content={"error": repr(e)}, status_code=500)
 
 
 async def check_http_version_middleware(
@@ -192,8 +197,10 @@ class ChromaAPIRouter(fastapi.APIRouter):  # type: ignore
 class FastAPI(Server):
     def __init__(self, settings: Settings):
         ProductTelemetryClient.SERVER_CONTEXT = ServerContext.FASTAPI
-        # https://fastapi.tiangolo.com/advanced/custom-response/#use-orjsonresponse
-        self._app = fastapi.FastAPI(debug=True, default_response_class=ORJSONResponse)
+        # Use the shared strict JSON codec for responses and NumPy payloads.
+        self._app = fastapi.FastAPI(
+            debug=True, default_response_class=ChromaJSONResponse
+        )
         self._system = System(settings)
         self._api: ServerAPI = self._system.instance(ServerAPI)
 
@@ -455,8 +462,8 @@ class FastAPI(Server):
 
     async def rate_limit_exception_handler(
         self, request: Request, exc: RateLimitError
-    ) -> ORJSONResponse:
-        return ORJSONResponse(
+    ) -> ChromaJSONResponse:
+        return ChromaJSONResponse(
             status_code=429,
             content={"message": "Rate limit exceeded."},
         )
@@ -466,8 +473,8 @@ class FastAPI(Server):
 
     async def quota_exception_handler(
         self, request: Request, exc: QuotaError
-    ) -> ORJSONResponse:
-        return ORJSONResponse(
+    ) -> ChromaJSONResponse:
+        return ChromaJSONResponse(
             status_code=400,
             content={"message": exc.message()},
         )
@@ -566,7 +573,9 @@ class FastAPI(Server):
             await to_thread.run_sync(
                 lambda: cast(
                     ServerAuthenticationProvider, self.authn_provider
-                ).authenticate_or_raise(dict(request.headers))  # type: ignore
+                ).authenticate_or_raise(
+                    dict(request.headers)
+                )  # type: ignore
             ),
         )
 
@@ -579,7 +588,7 @@ class FastAPI(Server):
         def process_create_database(
             tenant: str, headers: Headers, raw_body: bytes
         ) -> None:
-            db = validate_model(CreateDatabase, orjson.loads(raw_body))
+            db = validate_model(CreateDatabase, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
@@ -657,7 +666,7 @@ class FastAPI(Server):
         request: Request,
     ) -> None:
         def process_create_tenant(request: Request, raw_body: bytes) -> None:
-            tenant = validate_model(CreateTenant, orjson.loads(raw_body))
+            tenant = validate_model(CreateTenant, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
@@ -809,7 +818,7 @@ class FastAPI(Server):
         def process_create_collection(
             request: Request, tenant: str, database: str, raw_body: bytes
         ) -> CollectionModel:
-            create = validate_model(CreateCollection, orjson.loads(raw_body))
+            create = validate_model(CreateCollection, loads(raw_body))
             if not create.configuration:
                 if create.metadata:
                     configuration = (
@@ -932,7 +941,7 @@ class FastAPI(Server):
         def process_update_collection(
             request: Request, collection_id: str, raw_body: bytes
         ) -> None:
-            update = validate_model(UpdateCollection, orjson.loads(raw_body))
+            update = validate_model(UpdateCollection, loads(raw_body))
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
                 request.headers,
@@ -1007,7 +1016,7 @@ class FastAPI(Server):
             def process_attach_function(
                 request: Request, raw_body: bytes
             ) -> Dict[str, Any]:
-                body = orjson.loads(raw_body)
+                body = loads(raw_body)
                 # NOTE: Auth check for attaching functions
                 self.sync_auth_request(
                     request.headers,
@@ -1104,7 +1113,7 @@ class FastAPI(Server):
         try:
 
             def process_add(request: Request, raw_body: bytes) -> bool:
-                add = validate_model(AddEmbedding, orjson.loads(raw_body))
+                add = validate_model(AddEmbedding, loads(raw_body))
                 # NOTE(rescrv, iron will auth):  Implemented.
                 self.sync_auth_request(
                     request.headers,
@@ -1153,7 +1162,7 @@ class FastAPI(Server):
         collection_id: str,
     ) -> None:
         def process_update(request: Request, raw_body: bytes) -> bool:
-            update = validate_model(UpdateEmbedding, orjson.loads(raw_body))
+            update = validate_model(UpdateEmbedding, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
@@ -1196,7 +1205,7 @@ class FastAPI(Server):
         collection_id: str,
     ) -> None:
         def process_upsert(request: Request, raw_body: bytes) -> bool:
-            upsert = validate_model(AddEmbedding, orjson.loads(raw_body))
+            upsert = validate_model(AddEmbedding, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
@@ -1242,7 +1251,7 @@ class FastAPI(Server):
         request: Request,
     ) -> GetResult:
         def process_get(request: Request, raw_body: bytes) -> GetResult:
-            get = validate_model(GetEmbedding, orjson.loads(raw_body))
+            get = validate_model(GetEmbedding, loads(raw_body))
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
                 request.headers,
@@ -1293,7 +1302,7 @@ class FastAPI(Server):
         request: Request,
     ) -> DeleteResult:
         def process_delete(request: Request, raw_body: bytes) -> DeleteResult:
-            delete = validate_model(DeleteEmbedding, orjson.loads(raw_body))
+            delete = validate_model(DeleteEmbedding, loads(raw_body))
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
                 request.headers,
@@ -1387,7 +1396,7 @@ class FastAPI(Server):
             "internal.get_nearest_neighbors", OpenTelemetryGranularity.OPERATION
         )
         def process_query(request: Request, raw_body: bytes) -> QueryResult:
-            query = validate_model(QueryEmbedding, orjson.loads(raw_body))
+            query = validate_model(QueryEmbedding, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  Implemented.
             self.sync_auth_request(
@@ -1676,7 +1685,7 @@ class FastAPI(Server):
         def process_create_database(
             tenant: str, headers: Headers, raw_body: bytes
         ) -> None:
-            db = validate_model(CreateDatabase, orjson.loads(raw_body))
+            db = validate_model(CreateDatabase, loads(raw_body))
 
             (
                 maybe_tenant,
@@ -1744,7 +1753,7 @@ class FastAPI(Server):
         request: Request,
     ) -> None:
         def process_create_tenant(request: Request, raw_body: bytes) -> None:
-            tenant = validate_model(CreateTenant, orjson.loads(raw_body))
+            tenant = validate_model(CreateTenant, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  v1
             maybe_tenant, _ = self.sync_auth_and_get_tenant_and_database_for_request(
@@ -1875,7 +1884,7 @@ class FastAPI(Server):
         def process_create_collection(
             request: Request, tenant: str, database: str, raw_body: bytes
         ) -> CollectionModel:
-            create = validate_model(CreateCollection, orjson.loads(raw_body))
+            create = validate_model(CreateCollection, loads(raw_body))
             configuration = (
                 CreateCollectionConfiguration()
                 if not create.configuration
@@ -1971,7 +1980,7 @@ class FastAPI(Server):
         def process_update_collection(
             request: Request, collection_id: str, raw_body: bytes
         ) -> None:
-            update = validate_model(UpdateCollection, orjson.loads(raw_body))
+            update = validate_model(UpdateCollection, loads(raw_body))
             # NOTE(rescrv, iron will auth):  v1
             self.sync_auth_and_get_tenant_and_database_for_request(
                 request.headers,
@@ -2044,7 +2053,7 @@ class FastAPI(Server):
         try:
 
             def process_add(request: Request, raw_body: bytes) -> bool:
-                add = validate_model(AddEmbedding, orjson.loads(raw_body))
+                add = validate_model(AddEmbedding, loads(raw_body))
                 # NOTE(rescrv, iron will auth):  v1
                 self.sync_auth_and_get_tenant_and_database_for_request(
                     request.headers,
@@ -2086,7 +2095,7 @@ class FastAPI(Server):
         collection_id: str,
     ) -> None:
         def process_update(request: Request, raw_body: bytes) -> bool:
-            update = validate_model(UpdateEmbedding, orjson.loads(raw_body))
+            update = validate_model(UpdateEmbedding, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  v1
             self.sync_auth_and_get_tenant_and_database_for_request(
@@ -2123,7 +2132,7 @@ class FastAPI(Server):
         collection_id: str,
     ) -> None:
         def process_upsert(request: Request, raw_body: bytes) -> bool:
-            upsert = validate_model(AddEmbedding, orjson.loads(raw_body))
+            upsert = validate_model(AddEmbedding, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  v1
             self.sync_auth_and_get_tenant_and_database_for_request(
@@ -2163,7 +2172,7 @@ class FastAPI(Server):
         request: Request,
     ) -> GetResult:
         def process_get(request: Request, raw_body: bytes) -> GetResult:
-            get = validate_model(GetEmbedding, orjson.loads(raw_body))
+            get = validate_model(GetEmbedding, loads(raw_body))
             # NOTE(rescrv, iron will auth):  v1
             self.sync_auth_and_get_tenant_and_database_for_request(
                 request.headers,
@@ -2208,7 +2217,7 @@ class FastAPI(Server):
         request: Request,
     ) -> DeleteResult:
         def process_delete(request: Request, raw_body: bytes) -> DeleteResult:
-            delete = validate_model(DeleteEmbedding, orjson.loads(raw_body))
+            delete = validate_model(DeleteEmbedding, loads(raw_body))
             # NOTE(rescrv, iron will auth):  v1
             self.sync_auth_and_get_tenant_and_database_for_request(
                 request.headers,
@@ -2288,7 +2297,7 @@ class FastAPI(Server):
         request: Request,
     ) -> QueryResult:
         def process_query(request: Request, raw_body: bytes) -> QueryResult:
-            query = validate_model(QueryEmbedding, orjson.loads(raw_body))
+            query = validate_model(QueryEmbedding, loads(raw_body))
 
             # NOTE(rescrv, iron will auth):  v1
             self.sync_auth_and_get_tenant_and_database_for_request(

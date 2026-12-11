@@ -1,11 +1,11 @@
 from typing import Any, Dict, Mapping, Optional, TypeVar
 from urllib.parse import quote, urlparse, urlunparse
 import logging
-import orjson as json
 import httpx
 
 import chromadb.errors as errors
 from chromadb.config import Component, Settings, System
+from chromadb.utils.json import loads
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +113,7 @@ class BaseHTTPClient(Component):
 
         chroma_error = None
         try:
-            body = json.loads(resp.text)
+            body = loads(resp.text)
             if "error" in body:
                 if body["error"] in errors.error_types:
                     chroma_error = errors.error_types[body["error"]](body["message"])

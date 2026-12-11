@@ -1,7 +1,7 @@
 import asyncio
 from uuid import UUID
 import urllib.parse
-import orjson
+
 from typing import Any, Mapping, Optional, cast, Tuple, Sequence, Dict, List
 import logging
 import httpx
@@ -10,6 +10,7 @@ from chromadb import __version__
 from chromadb.auth import UserIdentity
 from chromadb.api.async_api import AsyncServerAPI
 from chromadb.api.base_http_client import BaseHTTPClient
+from chromadb.utils.json import dumps, loads
 from chromadb.api.collection_configuration import (
     CreateCollectionConfiguration,
     UpdateCollectionConfiguration,
@@ -150,14 +151,12 @@ class AsyncFastAPI(BaseHTTPClient, AsyncServerAPI):
     def get_api_url(self) -> str:
         return self._api_url
 
-    async def _make_request(
-        self, method: str, path: str, **kwargs: Dict[str, Any]
-    ) -> Any:
-        # If the request has json in kwargs, use orjson to serialize it,
+    async def _make_request(self, method: str, path: str, **kwargs: Any) -> Any:
+        # Serialize request JSON explicitly so NumPy values are supported,
         # remove it from kwargs, and add it to the content parameter
         # This is because httpx uses a slower json serializer
         if "json" in kwargs:
-            data = orjson.dumps(kwargs.pop("json"), option=orjson.OPT_SERIALIZE_NUMPY)
+            data = dumps(kwargs.pop("json"))
             kwargs["content"] = data
 
         # Unlike requests, httpx does not automatically escape the path
@@ -166,7 +165,7 @@ class AsyncFastAPI(BaseHTTPClient, AsyncServerAPI):
 
         response = await self._get_client().request(method, url, **cast(Any, kwargs))
         BaseHTTPClient._raise_chroma_error(response)
-        return orjson.loads(response.text)
+        return loads(response.text)
 
     @trace_method("AsyncFastAPI.heartbeat", OpenTelemetryGranularity.OPERATION)
     @override
